@@ -1,5 +1,5 @@
 // api/stream.js — Vercel Edge Function (no caching, minimum overhead)
-// GET /api/stream?id=<track_id>[&quality=high|medium|low]
+// GET /api/stream?id=<track_id>[&quality=high|medium|low|auto]
 
 export const config = { runtime: 'edge' };
 
@@ -7,11 +7,6 @@ const KEY_STR      = 'gy1t#b@jl(b$wtme';
 const IV_STR       = 'xC4dmVJAq14BfntX';
 const HLS_BASE_URL = 'https://vodhlsgaana-ebw.akamaized.net/';
 const USER_AGENT   = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
-
-// device id used by the web player (also sent as "ps" in the body)
-const DEVICE_ID = 'ba057618-ee8d-4fac-8210-0a6778eca119';
-// fixed web token seen in captured requests ("ht" field)
-const HT_TOKEN  = '70396f270fa64a10448c0c11774e967a57618-=';
 
 const TE      = new TextEncoder();
 const IV      = TE.encode(IV_STR);
@@ -24,16 +19,14 @@ const RESP_HEADERS = {
 };
 
 const API_HEADERS = {
-    'content-type': 'application/x-www-form-urlencoded',
-    'user-agent': USER_AGENT,
     'accept': 'application/json, text/plain, */*',
+    'user-agent': USER_AGENT,
     'origin': 'https://gaana.com',
     'referer': 'https://gaana.com/',
     'deviceType': 'GaanaWebsiteApp',
     'appVersion': 'V6',
     'gaanaAppVersion': 'gaanaAndroid-8.60.2',
     'COUNTRY': 'IN',
-    'deviceId': DEVICE_ID,
 };
 
 // cache CryptoKey per isolate (not the response — just the key object)
@@ -48,7 +41,6 @@ function getKey() {
 }
 
 // AES-128-CBC decrypt with zero padding (mirrors OpenSSL OPENSSL_ZERO_PADDING).
-// Appends one block so WebCrypto's PKCS#7 remover strips only that block.
 async function decryptRaw(ct, key) {
     if (!ct.length || (ct.length & 15)) return new Uint8Array(0);
     const lastBlock = ct.subarray(ct.length - 16);
@@ -79,6 +71,33 @@ function b64decode(str) {
     } catch { return null; }
 }
 
+// decrypt a Gaana "message" string -> HLS path
+async function resolveMessage(msg, key) {
+    const sp = String(msg);
+    const offset = sp.charCodeAt(0) - 48;
+    if (offset < 0 || offset > 9) return null;
+    const ct = b64decode(sp.slice(offset + 16));
+    if (!ct || !ct.length) return null;
+    const plain = await decryptRaw(ct, key);
+
+    let hlsIdx = -1;
+    for (let i = 0, end = plain.length - 4; i <= end; i++) {
+        if (plain[i] === 0x68 && plain[i+1] === 0x6c && plain[i+2] === 0x73 && plain[i+3] === 0x2f) {
+            hlsIdx = i;
+            break;
+        }
+    }
+    if (hlsIdx === -1) return null;
+
+    let path = '';
+    for (let i = hlsIdx; i < plain.length; i++) {
+        const c = plain[i];
+        if (c < 0x20 || c > 0x7e) break;
+        path += String.fromCharCode(c);
+    }
+    return path || null;
+}
+
 const fail = (status, error) => new Response(
     JSON.stringify({ success: false, error }),
     { status, headers: RESP_HEADERS }
@@ -90,74 +109,64 @@ export default async function handler(req) {
     if (!trackId) return fail(400, 'missing id');
     const quality = u.searchParams.get('quality') || 'high';
 
-    // ---- 1. fetch stream_path from Gaana ----
-    let data;
+    // ---- 1. track_id -> seokey via apiv2 ----
+    let seokey;
     try {
-        const res = await fetch('https://gaana.com/napi/get-stream-url', {
-            method: 'POST',
-            headers: API_HEADERS,
-            body: 'ps=' + encodeURIComponent(DEVICE_ID)
-                + '&ht=' + encodeURIComponent(HT_TOKEN)
-                + '&request_type=web'
-                + '&track_id=' + encodeURIComponent(trackId)
-                + '&quality=' + encodeURIComponent(quality)
-                + '&st=hls'
-                + '&ssl=false',
-            cache: 'no-store',
-        });
-        data = await res.json();
+        const infoRes = await fetch(
+            'https://apiv2.gaana.com/track/info?track_id=' + encodeURIComponent(trackId),
+            { headers: API_HEADERS, cache: 'no-store' }
+        );
+        const info = await infoRes.json();
+        seokey = info?.seokey;
     } catch (e) {
-        return fail(502, 'upstream: ' + (e?.message || 'fail'));
+        return fail(502, 'info: ' + (e?.message || 'fail'));
     }
+    if (!seokey) return fail(502, 'no seokey');
 
-    // napi returns status:1 on success (old endpoint used api_status:"success")
-    const ok = data && (data.status === 1 || data.status === '1'
-        || data.api_status === 'success');
-    if (!ok || !data.stream_path) {
-        return fail(502, 'no stream_path');
-    }
-
-    // ---- 2. decrypt ----
-    const sp = String(data.stream_path);
-    const offset = sp.charCodeAt(0) - 48;
-    if (offset < 0 || offset > 9) return fail(502, 'bad offset');
-
-    const ct = b64decode(sp.slice(offset + 16));
-    if (!ct || !ct.length) return fail(502, 'bad ciphertext');
-
-    let plain;
+    // ---- 2. seokey -> song_detail (urls) ----
+    let track;
     try {
-        plain = await decryptRaw(ct, await getKey());
+        const detailUrl = 'https://api.gaana.com/?request_type=web&st=hls&pkc=true'
+            + '&type=song&subtype=song_detail'
+            + '&seokey=' + encodeURIComponent(seokey)
+            + '&limit=0,1';
+        const detailRes = await fetch(detailUrl, { headers: API_HEADERS, cache: 'no-store' });
+        const detail = await detailRes.json();
+        track = detail?.tracks?.[0];
+    } catch (e) {
+        return fail(502, 'detail: ' + (e?.message || 'fail'));
+    }
+    if (!track || !track.urls) return fail(502, 'no urls');
+
+    // ---- 3. pick quality (fallback order) ----
+    const urls = track.urls;
+    const q = urls[quality] ? quality
+        : urls.high ? 'high'
+        : urls.medium ? 'medium'
+        : urls.auto ? 'auto'
+        : Object.keys(urls)[0];
+    const chosen = q && urls[q];
+    if (!chosen || !chosen.message) return fail(502, 'no stream message');
+
+    // ---- 4. decrypt ----
+    let path;
+    try {
+        path = await resolveMessage(chosen.message, await getKey());
     } catch (e) {
         return fail(502, 'decrypt: ' + (e?.message || 'fail'));
     }
+    if (!path) return fail(502, 'no hls path');
 
-    // ---- 3. find "hls/" and read printable path (byte-level, no string dupes) ----
-    let hlsIdx = -1;
-    for (let i = 0, end = plain.length - 4; i <= end; i++) {
-        if (plain[i] === 0x68 && plain[i+1] === 0x6c && plain[i+2] === 0x73 && plain[i+3] === 0x2f) {
-            hlsIdx = i;
-            break;
-        }
-    }
-    if (hlsIdx === -1) return fail(502, 'no hls path');
-
-    let path = '';
-    for (let i = hlsIdx; i < plain.length; i++) {
-        const c = plain[i];
-        if (c < 0x20 || c > 0x7e) break;
-        path += String.fromCharCode(c);
-    }
-
-    // ---- 4. respond ----
-    const base = (data.stream_server || HLS_BASE_URL).replace(/\/+$/, '/') || HLS_BASE_URL;
+    // ---- 5. respond ----
     return new Response(
         '{"success":true'
         + ',"track_id":' + JSON.stringify(trackId)
-        + ',"quality":' + JSON.stringify(quality)
-        + ',"hls_url":' + JSON.stringify(base + path)
-        + ',"bit_rate":' + JSON.stringify(data.bit_rate || '')
-        + ',"track_format":' + JSON.stringify(data.track_format || '')
+        + ',"seokey":' + JSON.stringify(seokey)
+        + ',"quality":' + JSON.stringify(q)
+        + ',"hls_url":' + JSON.stringify(HLS_BASE_URL + path)
+        + ',"bit_rate":' + JSON.stringify(chosen.bitRate || '')
+        + ',"track_title":' + JSON.stringify(track.track_title || '')
+        + ',"track_format":"mp4_aac"'
         + '}',
         { status: 200, headers: RESP_HEADERS }
     );
