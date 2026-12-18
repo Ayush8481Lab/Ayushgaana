@@ -8,6 +8,11 @@ const IV_STR       = 'xC4dmVJAq14BfntX';
 const HLS_BASE_URL = 'https://vodhlsgaana-ebw.akamaized.net/';
 const USER_AGENT   = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36';
 
+// device id used by the web player (also sent as "ps" in the body)
+const DEVICE_ID = 'ba057618-ee8d-4fac-8210-0a6778eca119';
+// fixed web token seen in captured requests ("ht" field)
+const HT_TOKEN  = 'c981031ca3f331c03adaf8d0ce91eff857618-=';
+
 const TE      = new TextEncoder();
 const IV      = TE.encode(IV_STR);
 const ZERO_IV = new Uint8Array(16);
@@ -24,6 +29,11 @@ const API_HEADERS = {
     'accept': 'application/json, text/plain, */*',
     'origin': 'https://gaana.com',
     'referer': 'https://gaana.com/',
+    'deviceType': 'GaanaWebsiteApp',
+    'appVersion': 'V6',
+    'gaanaAppVersion': 'gaanaAndroid-8.60.2',
+    'COUNTRY': 'IN',
+    'deviceId': DEVICE_ID,
 };
 
 // cache CryptoKey per isolate (not the response — just the key object)
@@ -86,9 +96,13 @@ export default async function handler(req) {
         const res = await fetch('https://gaana.com/napi/get-stream-url', {
             method: 'POST',
             headers: API_HEADERS,
-            body: 'quality=' + encodeURIComponent(quality)
+            body: 'ps=' + encodeURIComponent(DEVICE_ID)
+                + '&ht=' + encodeURIComponent(HT_TOKEN)
+                + '&request_type=web'
                 + '&track_id=' + encodeURIComponent(trackId)
-                + '&request_type=web&st=hls&ssl=true&ps=ba057618-ee8d-4fac-8210-0a6778eca119&ht=c981031ca3f331c03adaf8d0ce91eff857618-%3D',
+                + '&quality=' + encodeURIComponent(quality)
+                + '&st=hls'
+                + '&ssl=true',
             cache: 'no-store',
         });
         data = await res.json();
@@ -96,12 +110,15 @@ export default async function handler(req) {
         return fail(502, 'upstream: ' + (e?.message || 'fail'));
     }
 
-    if (!data || data.api_status !== 'success' || !data.data?.stream_path) {
+    // napi returns status:1 on success (old endpoint used api_status:"success")
+    const ok = data && (data.status === 1 || data.status === '1'
+        || data.api_status === 'success');
+    if (!ok || !data.stream_path) {
         return fail(502, 'no stream_path');
     }
 
     // ---- 2. decrypt ----
-    const sp = String(data.data.stream_path);
+    const sp = String(data.stream_path);
     const offset = sp.charCodeAt(0) - 48;
     if (offset < 0 || offset > 9) return fail(502, 'bad offset');
 
@@ -133,14 +150,15 @@ export default async function handler(req) {
     }
 
     // ---- 4. respond ----
+    const base = (data.stream_server || HLS_BASE_URL).replace(/\/+$/, '/') || HLS_BASE_URL;
     return new Response(
         '{"success":true'
         + ',"track_id":' + JSON.stringify(trackId)
         + ',"quality":' + JSON.stringify(quality)
-        + ',"hls_url":' + JSON.stringify(HLS_BASE_URL + path)
-        + ',"bit_rate":' + JSON.stringify(data.data.bit_rate || '')
-        + ',"track_format":' + JSON.stringify(data.data.track_format || '')
+        + ',"hls_url":' + JSON.stringify(base + path)
+        + ',"bit_rate":' + JSON.stringify(data.bit_rate || '')
+        + ',"track_format":' + JSON.stringify(data.track_format || '')
         + '}',
         { status: 200, headers: RESP_HEADERS }
     );
-        }
+}
