@@ -11,7 +11,7 @@ const USER_AGENT   = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.
 // device id used by the web player (also sent as "ps" in the body)
 const DEVICE_ID = 'ba057618-ee8d-4fac-8210-0a6778eca119';
 // fixed web token seen in captured requests ("ht" field)
-const HT_TOKEN  = '70396f270fa64a10448c0c11774e967a57618-=D';
+const HT_TOKEN  = '70396f270fa64a10448c0c11774e967a57618-=';
 
 const TE      = new TextEncoder();
 const IV      = TE.encode(IV_STR);
