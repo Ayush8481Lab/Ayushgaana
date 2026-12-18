@@ -83,12 +83,12 @@ export default async function handler(req) {
     // ---- 1. fetch stream_path from Gaana ----
     let data;
     try {
-        const res = await fetch('https://gaana.com/api/stream-url', {
+        const res = await fetch('https://gaana.com/napi/get-stream-url', {
             method: 'POST',
             headers: API_HEADERS,
             body: 'quality=' + encodeURIComponent(quality)
                 + '&track_id=' + encodeURIComponent(trackId)
-                + '&stream_format=mp4',
+                + '&request_type=web&st=hls&ssl=true',
             cache: 'no-store',
         });
         data = await res.json();
