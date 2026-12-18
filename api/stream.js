@@ -102,7 +102,7 @@ export default async function handler(req) {
                 + '&track_id=' + encodeURIComponent(trackId)
                 + '&quality=' + encodeURIComponent(quality)
                 + '&st=hls'
-                + '&ssl=true',
+                + '&ssl=false',
             cache: 'no-store',
         });
         data = await res.json();
