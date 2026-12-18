@@ -88,7 +88,7 @@ export default async function handler(req) {
             headers: API_HEADERS,
             body: 'quality=' + encodeURIComponent(quality)
                 + '&track_id=' + encodeURIComponent(trackId)
-                + '&request_type=web&st=hls&ssl=true',
+                + '&request_type=web&st=hls&ssl=true&ps=ba057618-ee8d-4fac-8210-0a6778eca119&ht=c981031ca3f331c03adaf8d0ce91eff857618-%3D',
             cache: 'no-store',
         });
         data = await res.json();
